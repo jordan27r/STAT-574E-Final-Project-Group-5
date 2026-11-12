@@ -1,0 +1,51 @@
+---
+title: "Clean up script"
+author: "Chloe Florence"
+date: "2026-11-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### Loading in data
+
+```{r}
+library(sf)
+library(dplyr)
+full_data <- read_sf("~/Downloads/MATH_574E/Final_project/pimaTractsWithStops.geojson")
+colnames(full_data)
+
+```
+### New columns
+
+```{r}
+full_data$stop_density <- full_data$n_stops_fixed / full_data$Shape__Are
+full_data$tract_pop_density <- full_data$Pop2010 / full_data$Shape__Are
+```
+
+### Subsetting
+
+```{r}
+useful_cols <- c("NAMELSAD10", "Urban","Pop2010", "OHU2010","HUNVFlag","LowIncomeT","PovertyRat","MedianFami","LA1and10", 
+                 "LAPOP1_10", "TractKids", "TractSenio", "TractWhite", "TractBlack", "TractAsian", "TractNHOPI", "TractAIAN", 
+                 "TractOMult", "TractHispa", "TractHUNV", "TractSNAP", "Shape__Are", "Shape__Len", "n_stops", "n_stops_fixed", 
+                 "geometry", "stop_density", "tract_pop_density")
+
+data_subset <- full_data %>% select(useful_cols)
+dim(data_subset)
+```
+
+
+```{r}
+st_write(data_subset, "pima_tracts_shortened.geojson")
+```
+
+
+
+
+
+
+
+
