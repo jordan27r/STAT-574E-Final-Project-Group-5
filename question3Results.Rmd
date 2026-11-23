@@ -1,0 +1,119 @@
+---
+title: "Question 3 Analysis"
+author: "Jordan Robinson"
+date: "2026-11-23"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r warning=FALSE, message=FALSE}
+library(tidyverse)
+library(sf)
+library(spatstat)
+library(spmodel)
+
+```
+
+Data Set Up
+```{r warning=FALSE, message=FALSE}
+
+# Load data and filter only bus stops, not shuttle spots
+data <- st_read("busStopsWithCensusData_v2.geojson")
+
+busAmmenities <- data %>% 
+  filter(Bicycle == 0) %>% 
+  mutate(overallScore = rowSums(across(Bench:Bicycle), na.rm = TRUE))
+
+# Convert to point pattern to calculate closest distance neighbor
+bus_utm <- st_transform(busAmmenities, crs =32613)
+bus_ppp <- as.ppp(bus_utm)
+
+busPPPDists <- data.frame(type=marks(bus_ppp), nn=nndist(bus_ppp)) %>% 
+  select(type.StopId, nn, type.overallScore, type.StopAbbr,type.OnStreet, type.AtStreet,
+         type.Lon, type.Lat,type.GeoStatus, type.Bench, type.Shelter, type.Lighting,
+         type.Garbage, type.Telephone, type.SignPost, type.Bicycle, type.Urban,
+         type.NAMELSAD10, type.ACS12_ID, type.Pop2010, type.PovertyRat, type.MedianFami,
+         type.Shape__Are, type.Shape__Len
+         ) %>% 
+  mutate(popDensity = type.Pop2010 / type.Shape__Are)
+
+busPoints <- st_as_sf(busPPPDists, coords=c("type.Lon", "type.Lat"))
+
+
+```
+
+
+Plots
+```{r}
+
+ggplot(data=busAmmenities)+
+  geom_histogram(aes(x=overallScore))
+
+ggplot(data=busPPPDists)+
+  geom_histogram(aes(x=nn), binwidth = 100)+
+  labs(title = "Distribution of distances between bus stops")
+
+ggplot(data=busPPPDists %>% filter(nn<400))+
+  geom_histogram(aes(x=nn))+
+  labs(title="Distribution of distances between bus stops, less than 400 units")
+
+ggplot()+
+  geom_sf(data=busAmmenities, aes(color=overallScore))+
+  scale_color_viridis_c()
+
+
+```
+
+
+Analysis
+```{r}
+# spglmMod <- spmodel::spglm(type.overallScore~nn+type.PovertyRat+type.Urban+popDensity,
+#                          family = poisson, data = busPoints)
+# summary(spglmMod)
+# Takes FOREVER to run, no significant variables, AIC = 10000+
+
+regMod <- glm(type.overallScore~nn+type.PovertyRat+type.Urban+popDensity,
+              family = poisson(link="log"),
+                         data = busPoints)
+summary(regMod)
+
+
+
+# SAR Model
+sarMod <- spautor(type.overallScore~nn+type.PovertyRat+type.Urban+popDensity, family = poisson(link="log"),
+                  data = busPoints, spcov_type = "sar", cutoff = 1000)
+summary(sarMod)
+
+
+```
+
+
+Comparing Analyses
+```{r}
+AIC( regMod, sarMod)
+
+# raw, then adjusted MSPE
+boot::cv.glm(busPoints, regMod)$delta
+
+loocv(sarMod)
+
+```
+
+Based on the AIC results, the strongest model for analyzing the impact of neighbor distance on our discrete outcome, number of ammenities, is a SAR linear model
+
+
+
+
+
+
+
+
+
+
+
+
+
