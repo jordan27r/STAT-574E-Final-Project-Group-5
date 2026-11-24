@@ -1,0 +1,84 @@
+---
+title: "Question1"
+author: "Chloe Florence"
+date: "2026-11-23"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(sf)
+library(spmodel)
+library(dplyr)
+```
+
+
+## From proposal 
+
+Question: Does bus stop density within census tract correlate with increased food accessibility?
+
+Outcome Variable:
+The density of bus stops in a census tract (number of bus stops divided by the area of tract). 
+
+Predictors:
+Each tract is given a binary low access rating.This is a binary measure signaling if more than 33% of the census tract is 1 mi from a grocery store in an urban area and 10 miles in a rural area. Poverty rate and urban status will also be used as control variables.
+
+Model
+A spatial generalized linear model with an exponential link will be used to model bus stop density. This is appropriate for this situation because the density of the stops will be a positive number. 
+
+### Reading in Data
+
+```{r}
+data <- read_sf("pima_tracts_shortened.geojson")
+head(data)
+colnames(data)
+```
+
+### Building Model
+
+```{r}
+sum(data$stop_density == 0)
+dim(data)
+
+# dataset with ecah tract with at least one stop
+stops <- data %>% filter(stop_density > 0)
+dim(stops)
+
+stops$scaled_density <- stops$stop_density * 1000000
+```
+
+All of the response values for below code need to be greater than zero so for now choosing to exclude those tracts with 0 stops.
+
+This leaves us with 181 census tracts down from 241 because 60 tracts have no stops in them.
+
+Since the stop density is so small I scaled it by multiplying every term by a constant. Before the model would not converge but with the scaled density it is converging correctly.
+
+```{r}
+# slight change from proposal, we said exponential but spgautor only supports Gamma
+stops_CAR_exp <- spgautor(scaled_density ~ LA1and10 + PovertyRat + Urban, 
+                          data = stops, 
+                          spcov_type = "car",
+                          family = Gamma
+                          )
+summary(stops_CAR_exp)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
