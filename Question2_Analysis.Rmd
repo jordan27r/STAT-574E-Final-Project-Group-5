@@ -1,0 +1,487 @@
+---
+title: "Question2"
+author: "KyeongHee Kim"
+date: "2026-11-26"
+output: pdf_document
+---
+
+## 1. Research Question
+
+* Question2 : Do higher population densities correlate with greater availability of amenities at bus stops across census tracts?\
+
+* Outcome Variable\
+Outcome is an average number of amenities per bus stop in each census tract. Only four amenities (`Bench`, `Shelter`, `Lighting`, `Garbage`) are selected. Each amenity variable is binary as 1 being present and 0 being absent. `Public telephone` is excluded since there are discrepancies in data availability between the current portal and local dataset. `Sign post` appears to indicate no amenity availability, so it is also excluded for this study. The four amenity variables will be summed to create a total amenity score for each bus stop ranging from 0 to 4. A score of 0 indicates that none of the amenities are available while a score of 4 indicates that all four amenities are available. An average number of these four amenities per bus stop will be calculated by dividing the total amenity score by the total number of bus stops in that tract.\
+
+* Predictor Variable\
+The predictor is population density which represents the number of people per square mile. The population density will be calculated by dividing the total population (`Pop2010`) by the corresponding census tract area. The tract area will be calculated using `geometry`.\
+
+* Control Variables\
+`PovertyRat` and `Urban` will be control variables to account for socioeconomic and geographic differences across census tracts. `PovertyRat` represents the percentage of the population living in poverty within each census tract. `Urban` represents the urban or rural classification of each census tract. This is a binary variable with 1 indicating an urban area and 0 indicating a rural area.\
+
+* Statistical Model\
+A weighted Gaussian regression will be used. The model accounts for differences in the number of bus stops contributing to each tract's average since averages calculated from a larger number of bus stops are generally more reliable than those calculated from fewer stops. However, since the average score is bounded between 0 and 4, residual diagnostics and predicted values will be examined to assess whether the Gaussian model provides an appropriate fit.\
+
+* Hypothesis\
+$H_1$: Census tracts with higher population densities have higher average bus stop amenity scores.\
+$H_0$: Population density is not associated with average bus stop amenity scores.\
+
+## 2. Data Preparation
+
+First, the census tract geometries were transformed into a projected coordinate reference system to prepare area calculations. The Pima County census tract which is 04019 was filtered. The geometries were transformed into NAD83 / UTM Zone 12N (EPSG:26912) using `st_transform`, and then the area of each census tract polygon were calculated in square meters using `st_area`.
+
+Because square miles are a more commonly used unit in U.S. demographic research, the calculated areas were converted from square meters to square miles. As such, the area in square meters was divided by 2589988.11 since one square miles is approximately equivalent to 2,589,988.11 square meters. 
+
+To find population density, the total population in 2010, `Pop2010` in each census tract was divided by its corresponding land area in square miles. The resulting population density variable represents the number of people per square mile in each census tract.  
+
+```{r, warning=FALSE, message=FALSE}
+# Load packages
+library(tidyverse)
+library(sf)
+library(car)
+library(spdep)
+library(spmodel)
+library(ggplot2)
+library(dplyr)
+
+# 1. Load joined bus stop dataset
+data <- st_read("busStopsWithCensusData_v2.geojson")
+
+# 2. Load census tract polygons
+foodAccess <- st_read("AZ_2019FoodAccess_Tracts.shp")
+
+# 3. Keep Pima County census tracts
+foodAccess <- foodAccess %>%
+  filter(str_sub(ACS12_ID, 1, 5) == "04019")
+
+# 4. Calculate census tract area in square miles
+foodAccess <- foodAccess %>%
+  mutate(
+    TractArea = as.numeric(
+      st_area(st_transform(geometry, 26912))
+    ) / 2589988.11
+  )
+
+# 5. Calculate population density
+foodAccess <- foodAccess %>%
+  mutate(PopDensity = Pop2010 / TractArea)
+```
+
+
+## 3. Variable Construction
+
+A total amenity score was calculated for each bus stop by summing the four amenity variables: benches, shelters, lighting, and garbage cans. The amenity variables were recorded 0 or 1. If an amenity is present, it adds one point resulting in the range of the total amenity score from zero to four.
+
+Then, bus stops were grouped by their census tract identifiers, `ACS12_ID`. The mean total amenity score was calculated for each census tract. This represents the average number of amenities available at bus stops within each census tract.
+
+Finally, the relevant variables including population density, poverty rate, and urban/rural classification were selected from the `foodAccess` dataset and combined with the average amenity scores using `ACS12_ID`.
+
+```{r}
+# 1. Calculate total amenity score for each bus stop
+data <- data %>%
+  mutate(
+    TotalAmenity = Bench + Shelter + Lighting + Garbage
+  )
+
+# 2. Calculate average amenity score by census tract
+tractAmenities <- data %>%
+  st_drop_geometry() %>%
+  group_by(ACS12_ID) %>%
+  summarise(
+    MeanAmenity = mean(TotalAmenity, na.rm = TRUE),
+    TotalStops = sum(
+      complete.cases(Bench, Shelter, Lighting, Garbage)
+    ),
+    .groups = "drop"
+  )
+
+# 3. Prepare census tract-level variables
+tractVariables <- foodAccess %>%
+  select(
+    ACS12_ID,
+    PopDensity,
+    PovertyRat,
+    Urban
+  )
+
+# 4. Combine all variables
+finalData <- tractVariables %>%
+  left_join(
+    tractAmenities,
+    by = "ACS12_ID"
+  )
+```
+
+
+## 4. Exploratory Data Analysis
+### 4.1 Prepare the analysis dataset
+
+An analytical dataset was created by filtering out census tract with missing average amenity scores and the total bus stops being greater than zero. This ensured that the resulting dataset contained valid amenity measurements and observations that could be used in the regression analysis later.
+
+```{r}
+# Remove census tracts without valid amenity scores
+analysisData <- finalData %>%
+  filter(
+    !is.na(MeanAmenity),
+    TotalStops > 0
+  )
+```
+
+
+### 4.2 Examine missing values
+
+After excluding missing average and zero bus stops, missing values were examined across all analytical variables. This verified the completeness of the dataset before proceeding with descriptive statistics and regression analysis. 
+
+```{r}
+analysisData %>%
+  summarise(
+    Missing_MeanAmenity = sum(is.na(MeanAmenity)),
+    Missing_PopDensity = sum(is.na(PopDensity)),
+    Missing_PovertyRat = sum(is.na(PovertyRat)),
+    Missing_Urban = sum(is.na(Urban)),
+    Missing_TotalStops = sum(is.na(TotalStops))
+  )
+```
+
+### 4.3. Descriptive statistics
+
+```{r}
+analysisData %>%
+  summarise(
+    N = n(),
+
+    Mean_Amenity = mean(MeanAmenity),
+    SD_Amenity = sd(MeanAmenity),
+
+    Mean_PopDensity = mean(PopDensity),
+    SD_PopDensity = sd(PopDensity),
+
+    Mean_Poverty = mean(PovertyRat),
+    SD_Poverty = sd(PovertyRat),
+
+    Mean_Stops = mean(TotalStops),
+    SD_Stops = sd(TotalStops)
+  )
+
+# Number of census tract in urban/rural
+table(analysisData$Urban)
+# Percentage of census tract in urban/rural
+prop.table(table(analysisData$Urban)) * 100
+```
+
+### 4.4. Examine variable distributions
+
+A histogram shows the distribution of average amenity scores across 194 census tracts. More than 30 census tracts have an average amenity score of zero while over 35 census tracts have 1.5 to 2.0 amenity scores on average. There are very few census tracts that have over 2.0 average amenity scores. No census tract has an average amenity score of 4, suggesting that the average availability of all four amenities is not observed in any census tract.
+
+```{r}
+# Distribution of average amenity scores
+ggplot(analysisData, aes(x = MeanAmenity)) +
+  geom_histogram(
+    binwidth = 0.25,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of Average Bus Stop Amenity Scores",
+    x = "Average Amenity Score",
+    y = "Number of Census Tracts"
+  ) +
+  theme_minimal()
+```
+A histogram shows the distribution of population density across 194 census tracts. Most census tracts have population densities below approximately 6,000 people per square mile. A few census tracts have substantially higher population densities, which reaches to  10,000 people per square mile. Overall, population density varies across census tracts.
+
+```{r}
+# Distribution of population density
+ggplot(analysisData, aes(x = PopDensity)) +
+  geom_histogram(
+    bins = 30,
+    fill = "darkseagreen",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of Population Density",
+    x = "Population Density (people per square mile)",
+    y = "Number of Census Tracts"
+  ) +
+  theme_minimal()
+```
+
+A histogram shows the distribution of poverty rate across 194 census tracts. Many census tracts have poverty rates between 5% and 30%, while relatively few census tracts have poverty rates exceeding 40%. This indicates considerable variation in poverty levels across census tracts.
+
+
+```{r}
+# Distribution of poverty rates
+ggplot(analysisData, aes(x = PovertyRat)) +
+  geom_histogram(
+    bins = 30,
+    fill = "coral",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of Poverty Rates",
+    x = "Population Living in Poverty (%)",
+    y = "Number of Census Tracts"
+  ) +
+  theme_minimal()
+```
+
+A scatter plot shows the relationship between the population density and the average amenity scores. The red regression line suggests that there is a positive association between population density and average amenity scores. This indicates that census tracts with higher population densities generally tend to have higher average amenity scores. The red regression line didn't weight the total number of bus stops in each census tract while it will be weighted later when fitting the model.
+However, observations are widely scattered around the fitted line, which suggests some variation in average amenity scores. One interesting observation in the plot is that several census tracts with population densities below approximately 2,500 people per square mile have zero average amenity scores.
+The plot suggests that population density may be positively associated with bus stop amenity availability.
+
+
+```{r}
+# Examine the relationship between population density and amenity availability
+ggplot(
+  analysisData,
+  aes(
+    x = PopDensity,
+    y = MeanAmenity
+  )
+) +
+  geom_point(
+    color = "steelblue",
+    alpha = 0.7,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    color = "red",
+    se = TRUE
+  ) +
+  labs(
+    title = "Population Density and Average Bus Stop Amenity Scores",
+    x = "Population Density (people per square mile)",
+    y = "Average Amenity Score"
+  ) +
+  theme_minimal()
+```
+
+A scatterplot shows the relationship between the population density and the average amenity scores with urban/rural classifications. Majority of observations belong to urban census tracts. The fitted regression lines show a generally similar positive pattern to the overall relationship observed in the previous scatterplot. However, there are very few rural observations with population densities below approximately 500 people per square mile. Additionally, rural observations appear to show greater variation in average amenity scores across population densities.
+
+
+```{r}
+# Examine the relationship by urban/rural classification
+ggplot(
+  analysisData,
+  aes(
+    x = PopDensity,
+    y = MeanAmenity,
+    color = factor(Urban)
+  )
+) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(
+    method = "lm",
+    se = FALSE
+  ) +
+  labs(
+    title = "Population Density and Amenities by Urban Classification",
+    x = "Population Density (people per square mile)",
+    y = "Average Amenity Score",
+    color = "Urban Classification"
+  ) +
+  scale_color_discrete(
+    labels = c("Rural", "Urban")
+  ) +
+  theme_minimal()
+```
+Population density, poverty rate, and the total number of bus stop in each census tract have a moderate positive correlation with average amenity scores.
+
+```{r}
+# Examine correlations
+cor(
+  analysisData %>%
+    st_drop_geometry() %>%
+    select(
+      MeanAmenity,
+      PopDensity,
+      PovertyRat,
+      TotalStops
+    ),
+  use = "complete.obs"
+)
+```
+
+## 5. Statistical Analysis
+
+A weighted Gaussian regression was used to examine the relationship between population density and average bus stop amenity availability across census tracts. The model included population density as the primary predictor, poverty rate and urban/rural classification as control variables. The regression was weighted by the total number of bus stops in each census tract to account for differences in the number of observations. Therefore, census tracts with more bus stops received greater weight in the regression analysis while those with fewer bus stops received less weight.
+
+The coefficient for population density is 0.0000649. The p-value is 0.00207 and the 95% CI is (0.0000239, 0.0001059). The p-value is less than 0.05 and the CI doesn't include zero. This suggests that the coefficient is statistically significant. For an increase of 1,000 people per square mile, there is an increase of 0.065 in average amenity scores on average per bus stop while holding poverty rate and urban/rural classification constant. 
+
+The coefficient for population density is 0.0149. The p-value is 0.00006 and the 95% CI is (0.0077, 0.0221). The p-value is less than 0.05 and the CI doesn't include zero. This suggests that the coefficient is statistically significant. For one percentage point increase in poverty rate, there is an increase of 0.0149 on average in average amenity scores per bus stop after accounting for population density and urban/rural classification.
+
+he coefficient for urban/rural classification is  0.437. The p-value is 0.04258 and the 95% CI is (0.0147, 0.8601). The p-value is less than 0.05 and the CI doesn't include zero. This suggests that the coefficient is statistically significant. Urban census tracts have an estimated 0.437 more amenities per bus stop than rural census tracts, holding population density and poverty rate constant.
+
+The model is statistically significant, F(3, 190) = 20.90 and the p-value is very small. The r-squared is 0.2481, which suggests approximately 24.81% of the variation in average amenity scores is explained by the weighted Gaussian regression. Overall, these findings suggest that population density is positively associated with bus stop amenity availability across census tracts in Pima County, Arizona.
+
+```{r}
+# Fit a weighted Gaussian regression
+wgr <- lm(
+  MeanAmenity ~ PopDensity + PovertyRat + Urban,
+  data = analysisData,
+  weights = TotalStops
+)
+
+summary(wgr)
+coef(wgr)
+confint(wgr)
+```
+## 6. Model Diagnostics
+
+* Residuals vs fitted:\
+Residuals are randomly scattered around zero and there is no distinct patterns. The linear assumption appears to be met.\
+
+* QQ plot:\
+Most of residuals follow the diagonal line, however, there are some deviations in the upper tail. The normality assumptions appears to be reasonably met.\
+
+* Scale-Location (homoscedasticity):\
+Residuals appear to be evenly distributed across fitted values. The red line seems slightly curved, however there is no strong funnel-shaped pattern. Therefore, constant variance assumption appears to be moderately met.\
+
+* Residuals vs Leverage:\
+Observation 61 appears to be highly influential compared to other observations. This observations needs a further investigation.\
+
+
+```{r}
+# Residual diagnostic plots
+par(mfrow = c(2, 2))
+plot(wgr)
+par(mfrow = c(1, 1))
+```
+The results show that predicted values range from 0 to 4. 
+
+```{r}
+# Calculate predicted values
+predicted <- predict(wgr)
+summary(predicted)
+
+# Count predictions outside the outcome range
+sum(predicted < 0 | predicted > 4)
+```
+VIF values for each variable are close to 1, which is low. This suggest that multicollinearity is not a concern in this model. 
+
+```{r}
+# Check muliticollinearity
+vif(wgr)
+```
+
+### 6.1 Investigate influential observations
+
+Cook's distance was calculated to assess influential points using a threshold of 4/n where n is 194 census tracts. Observation 61 showed a high Cook's distance in the plot, which suggests that it may have considerable influence on the regression estimates. However, observation 61 was retained since no further investigation was performed to assess this point. This influential point is a limitation of this weighted Gaussian regression analysis.
+
+```{r}
+# Cook's distance
+par(mar = c(4, 4, 2, 1))
+
+plot(
+  cooks.distance(wgr),
+  type = "h",
+  main = "Cook's Distance",
+  ylab = "Cook's Distance",
+  xlab = "Observation"
+)
+
+abline(
+  h = 4/nrow(analysisData),
+  col = "red",
+  lty = 2
+)
+```
+
+### 6.2 Spatial autocorrelation
+
+
+```{r}
+# Attach regression residuals to the spatial dataset
+analysisData_sf <- analysisData %>%
+  mutate(
+    residuals = as.numeric(residuals(wgr))
+  )
+
+# Keep only observations included in the regression
+analysisData_sf_matched <- analysisData_sf %>%
+  filter(!is.na(residuals))
+
+nrow(analysisData_sf_matched)
+```
+Large portions of the western and central areas appear green which indicates that observed amenity values are generally lower than the predicted values in those locations.\
+
+Some localized areas nearby downtown, east and south Tucson, show positive residuals which indicates that observed amenity values are higher than predicted values.\
+
+The more densely subdivided areas nearby downtown show a greater variation in residuals. Positive and negative residuals seem to be clustered across neighboring census tracts. Therefore, spatial regression models such as CAR is considered to account for potential spatial dependence.\
+
+```{r}
+# Define residual breaks
+breaks_resid <- seq(-2, 2, by = 0.25)
+
+# Create color palette
+pal_resid <- hcl.colors(
+  length(breaks_resid) - 1,
+  "PiYG",
+  rev = TRUE
+)
+
+# Plot residuals
+plot(
+  analysisData_sf_matched["residuals"],
+  breaks = breaks_resid,
+  lwd = 0.5,
+  pal = pal_resid,
+  main = "Spatial Distribution of Regression Residuals"
+)
+```
+
+### 6.3 CAR and SAR models
+
+CAR and SAR models were fitted using the standardized adjacency matrix W to account for spatial dependence among neighboring census tracts.
+
+In the CAR model, poverty rate is positively associated with average amenity scores. The corresponding p-value is 0.00322, which is statistically significant. However, population density and urban/rural classification were not statistically significant. 
+
+In the SAR model, poverty rate appears to be statistically significant with the p-value of 0.0000968. It also appears to be positively associated with average amenity scores. In addition, population density and urban/rural classification were not statistically significant. 
+
+Overall, both spatial models indicated that poverty rate may have a positive association with average amenity scores while the results from the weighted Gaussian regression showed all these three variables were statistically significant. These two models don't weight `TotalStops` as it was in the weighted Gaussian regression. Instead, they accounted for geographic dependence but didn't explicitly account for differences in the number of bus stops across census tracts. The difference may reflect spatial covariance and no weights on `TotalStops` in the spatial models.
+
+```{r, warning=FALSE}
+# Define neighbors
+nb <- poly2nb(analysisData_sf_matched)
+
+# Binary adjacency matrix
+W <- nb2mat(
+  nb,
+  style = "B",
+  zero.policy = TRUE
+)
+
+# CAR model 
+fit_CAR <- spautor(
+  MeanAmenity ~ PopDensity + PovertyRat + Urban,
+  data = analysisData_sf_matched,
+  spcov_type = "car",
+  W = W
+)
+
+summary(fit_CAR)
+
+# SAR model 
+fit_SAR <- spautor(
+  MeanAmenity ~ PopDensity + PovertyRat + Urban,
+  data = analysisData_sf_matched,
+  spcov_type = "sar",
+  W = W
+)
+
+summary(fit_SAR)
+```
+The CAR model appears to have a better fit than the SAR model. However, the difference is very small. 
+
+```{r}
+AIC(fit_CAR, fit_SAR)
+```
+
+The SAR model has a lower prediction error. The CAR model has a lower MSPE, RMSPE, and a higher squared correlation. Overall, the CAR model has a better predictive performance, predictive accuracy and a stronger relationship between predictions and observations. The CAR model appears to perform slightly better than the SAR model. This finding is consistent with the AIC comparison. 
+
+```{r}
+t(sapply(list("CAR" = fit_CAR, "SAR" = fit_SAR),loocv))
+```
+
+
+
