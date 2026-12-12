@@ -13,6 +13,13 @@ knitr::opts_chunk$set(echo = TRUE)
 library(sf)
 library(spmodel)
 library(dplyr)
+library(tmap)
+library(grid)
+library(spdep)
+library(mgcv)
+library(spdep)
+library(spatialreg)
+library(MASS)
 ```
 
 
@@ -32,6 +39,7 @@ A spatial generalized linear model with an exponential link will be used to mode
 ### Reading in Data
 
 ```{r}
+# pima_tracts_shortened.geojson created with clean_up_script.Rmd
 data <- read_sf("pima_tracts_shortened.geojson")
 head(data)
 colnames(data)
@@ -40,10 +48,53 @@ colnames(data)
 ### Building Model
 
 ```{r}
+hist(data$PovertyRat)
+table(data$Urban)
+
+useful <- st_drop_geometry(data[, c("PovertyRat","Urban","LA1and10","stop_density")])
+
+cor(as.matrix(useful[,1:4]))
+# The variables we are interesting in do not appear to be overly related to ache other. # The correlations are all relatively low
+```
+
+```{r}
+hist(data$stop_density)
+```
+
+Stop density is all quite small there are many crowded around 0. Those places with no stops. Theoretically this should range from 0 to 1 based on the design of the density. Howevery the values are all super small so I will multiply them all by a constant factor to make more separation between them and make they easier to interpret. 
+
+
+
+
+```{r}
+data$scaled_density <- data$stop_density * 100000
+hist(data$scaled_density)
+```
+
+I multiplied the stop density by 100,000 to get proportions that are still between 0 ad 1 but a little easier to interpret. Now the values range from 0 to 0.4. 
+
+
+# Model fit without spatial effects
+
+```{r, eval = F}
+
+non_spat_mod <- gam(scaled_density ~ LA1and10 + PovertyRat + Urban, 
+                    data,
+                    family = ziP)
+
+summary(non_spat_mod)
+AIC(non_spat_mod)
+```
+
+Al features are consisted important to the model. 
+
+
+
+```{r}
 sum(data$stop_density == 0)
 dim(data)
 
-# dataset with ecah tract with at least one stop
+# dataset with each tract with at least one stop
 stops <- data %>% filter(stop_density > 0)
 dim(stops)
 
@@ -57,6 +108,11 @@ This leaves us with 181 census tracts down from 241 because 60 tracts have no st
 Since the stop density is so small I scaled it by multiplying every term by a constant. Before the model would not converge but with the scaled density it is converging correctly.
 
 ```{r}
+hist(stops$scaled_density)
+```
+
+
+```{r}
 # slight change from proposal, we said exponential but spgautor only supports Gamma
 stops_CAR_exp <- spgautor(scaled_density ~ LA1and10 + PovertyRat + Urban, 
                           data = stops, 
@@ -64,21 +120,254 @@ stops_CAR_exp <- spgautor(scaled_density ~ LA1and10 + PovertyRat + Urban,
                           family = Gamma
                           )
 summary(stops_CAR_exp)
+AIC(stops_CAR_exp)
+```
+
+```{r}
+colnames(data)
+```
+
+
+
+```{r}
+model <- glm(n_stops_fixed ~ LA1and10 + PovertyRat + Urban,
+                data, 
+                family = poisson(link = "log"),
+                offset = log(Shape__Are)
+                )
+summary(model)
+```
+
+
+
+
+# Note: the following model does not account for statial dependence
+
+This model used the negative binomial distribution to try and account for over dispersion of zeros in this dataset. 
+
+It directly models the number of stops with an offset for the area of the tract.
+
+
+```{r}
+model <- glm.nb(n_stops_fixed ~ LA1and10 + PovertyRat + Urban + offset(log(Shape__Are)),
+                data
+                )
+summary(model)
+
+pois_non_spat_model <- glm(n_stops_fixed ~ LA1and10 + PovertyRat + Urban + offset(log(Shape__Are)), 
+                          family = poisson(link = "log"),
+                data
+                )
+summary(pois_non_spat_model)
 ```
 
 
 
 
 
+# Finding Moran's I to see if we have spatial dependency. 
+
+
+```{r}
+nb <- poly2nb(data, queen = TRUE)
+lw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+
+moran.test(residuals(model, type = "pearson"), lw, zero.policy = TRUE)
+
+```
+ Since the p-values is so small here we do have evidence that there is some spatial effects that we have not accounted for that are effecting the model.
+ 
+```{r}
+moran.test(data$n_stops_fixed, lw, zero.policy = TRUE)
+moran.test(data$stop_density, lw, zero.policy = TRUE)
+```
+ 
+Using Moran's I there is evidence that there is spatial dependency here so we should definitely have included that in our model. 
+
+
+# Spatial Model 
+
+```{r}
+# 1. Create a unique factor ID for each census tract (filtered to city limits)
+data$tract_id <- factor(1:nrow(data))
+
+# 2. Create the polygon neighbor list and match names to tract_id
+nb <- poly2nb(data, queen = TRUE)
+names(nb) <- levels(data$tract_id)
+
+# 3. Fit the Spatial Poisson GAM
+spatial_gam_poisson <- gam(
+  n_stops_fixed ~ LA1and10 + PovertyRat + Urban + 
+                  offset(log(Shape__Are)) + 
+                  s(tract_id, bs = "mrf", xt = list(nb = nb)),
+  family = poisson(link = "log"),
+  method = "REML",
+  data = data
+)
+
+# 3. Fit the Spatial Negative Binomial GAM
+spatial_gam_nb <- gam(
+  n_stops_fixed ~ LA1and10 + PovertyRat + Urban + 
+                  offset(log(Shape__Are)) + 
+                  s(tract_id, bs = "mrf", xt = list(nb = nb)),
+  family = nb(link = "log"),
+  method = "REML",
+  data = data
+)
+
+summary(spatial_gam_poisson)
+AIC(spatial_gam_poisson)
+
+#summary(spatial_gam_nb)
+#AIC(spatial_gam_nb)
+```
+
+```{r}
+# Extract coefficients and standard errors
+coef_table <- summary(spatial_gam_poisson)$p.table
+
+# Calculate 95% Wald confidence intervals
+results <- data.frame(
+  Estimate = coef_table[, "Estimate"],
+  SE = coef_table[, "Std. Error"],
+  Lower_95_CI = coef_table[, "Estimate"] -
+    1.96 * coef_table[, "Std. Error"],
+  Upper_95_CI = coef_table[, "Estimate"] +
+    1.96 * coef_table[, "Std. Error"],
+  P_value = coef_table[, "Pr(>|z|)"]
+)
+
+round(results, 4)
+
+IRR_results <- data.frame(
+  IRR = exp(results$Estimate),
+  Lower_95_CI = exp(results$Lower_95_CI),
+  Upper_95_CI = exp(results$Upper_95_CI),
+  P_value = results$P_value
+)
+
+round(IRR_results, 4)
+```
+
+```{r}
+# Calculate stops per square mile
+data$stop_density <- data$n_stops_fixed / data$Shape__Are
+
+# Calculate Q1 median
+q1_median <- median(
+  data$stop_density[data$LA1and10 == 1],
+  na.rm = TRUE
+)
+
+q1_median
+
+# Extract coefficient
+beta <- coef(spatial_gam_poisson)["LA1and10"]
+
+# Calculate IRR
+IRR <- exp(beta)
+
+# Calculate difference in stops per square mile
+reduction <- q1_median * (1 - IRR)
+
+cat(
+  "Q1 median:", round(q1_median, 2), "\n",
+  "IRR:", round(IRR, 2), "\n",
+  "Estimated reduction:", round(reduction, 2),
+  "stops per sq. mi.\n"
+)
+```
 
 
 
+Since these produce very similar response going to use the poisson response variable.
+
+```{r}
+# Fitted values
+fitted_values <- fitted(spatial_gam_poisson)
+
+resid_pearson <- residuals(spatial_gam_poisson, type = "pearson")
+# Q-Q plot
+qqnorm(resid_pearson)
+qqline(resid_pearson)
+
+plot(fitted_values, resid_pearson,
+     xlab = "Fitted Values",
+     ylab = "Pearson Residuals",
+     main = "Residuals vs. Fitted Values",
+     pch = 19,
+     col = "steelblue")
+
+abline(h = 0, col = "red", lwd = 2)
+```
+```{r}
+library(ggplot2)
+library(sf)
+
+# Add residuals to spatial data
+data$residuals <- resid_pearson
+
+# Map residuals
+ggplot(data) +
+  geom_sf(aes(fill = residuals), color = "white", linewidth = 0.1) +
+  scale_fill_gradient2(
+    low = "blue",
+    mid = "white",
+    high = "red",
+    midpoint = 0,
+    name = "Residuals"
+  ) +
+  theme_minimal()
+```
+
+
+```{r}
+min(data$residuals)
+max(data$residuals)
+```
+
+
+```{r}
+colnames(data)
+```
+
+
+```{r, eval = F}
+urban <- subset(data, Urban == 1 & n_stops_fixed > 2, select = c(geometry, LA))
+urban_bbox <- st_as_sfc(st_bbox(urban))
+big_map <- tm_shape(data) + 
+  tm_polygons(fill = "LA",
+              fill.legend = tm_legend(title = "Low Acess Tract")) +
+  tm_shape(urban_bbox) + 
+  tm_borders(col = "white", lwd = 2) +
+  tm_layout(
+    frame = FALSE,
+    legend.position = c("right","bottom")
+  ) + tm_title("Low Access Tracts and 1 mi (urban) and 10 mi (rural)")
+
+inset_map <- tm_shape(urban) + 
+  tm_polygons(fill = "LA", 
+              fill.legend = tm_legend(show = F)) +
+  tm_title("Urban Tracts", size = 0.9) +
+  tm_layout(
+    frame = T,
+    frame.lwd = 1.5,
+    bg.color = "white"
+  )
+
+grid.newpage()
+print(big_map)
+print(inset_map, vp = viewport(x = .2, y = 0.4, width = 0.7, height = 0.7))
+```
 
 
 
-
-
-
-
-
+```{r, eval = F}
+png("pima_la_tracts.png", width = 800, height = 600, res = 150)
+tm_shape(data) + tm_polygons(fill = "LA",
+                             fill.legend = tm_legend(title = "Low Access Tract")) +
+  tm_layout(legend.position = c("left","center")) +
+  tm_scale_categorical(labels = c("Low Access tract", "Not Low Acces tract"))
+dev.off()
+```
 
